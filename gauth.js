@@ -23,6 +23,22 @@
   if (window.ApexG || window.APEX_G_OWNER) return;
 
   var KEY = 'apexGTok';
+  var HINT = 'apexGHint';      // the Google account to renew for, so Google never asks "Choose an account"
+  var LOCK = 'apexGTokLock';   // one renewal at a time across every Apex window/tab
+  function hint() { try { return localStorage.getItem(HINT) || ''; } catch (e) { return ''; } }
+  function otherWindowRenewing() {
+    try { var t = +localStorage.getItem(LOCK) || 0; return Date.now() - t < 12000; } catch (e) { return false; }
+  }
+  function takeLock() { try { localStorage.setItem(LOCK, String(Date.now())); } catch (e) {} }
+  function dropLock() { try { localStorage.removeItem(LOCK); } catch (e) {} }
+  /* learn which account we're signed in as (the primary calendar's id is the account email) */
+  function learnHint() {
+    if (hint() || !tok) return;
+    fetch('https://www.googleapis.com/calendar/v3/users/me/calendarList/primary', { headers: { Authorization: 'Bearer ' + tok } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) { if (j && /@/.test(j.id || '')) try { localStorage.setItem(HINT, j.id); } catch (e) {} })
+      .catch(function () {});
+  }
   var SCOPE = 'https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly';
   var cfg = window.APEX_GCAL || {};
 
@@ -72,22 +88,37 @@
   function silent() {
     if (busy) return new Promise(function (res) { waiters.push(res); });
     if (!makeClient()) return Promise.resolve(false);
-    busy = true; lastTry = Date.now();
+    // another Apex window is already renewing: wait for its token instead of opening a second Google window
+    if (otherWindowRenewing()) {
+      busy = true; lastTry = Date.now();
+      return new Promise(function (res) {
+        var waited = 0;
+        var poll = function () {
+          if (load()) { busy = false; res(true); waiters.splice(0).forEach(function (f) { f(true); }); return; }
+          waited += 500;
+          if (waited >= 12000) { busy = false; res(false); waiters.splice(0).forEach(function (f) { f(false); }); return; }
+          setTimeout(poll, 500);
+        };
+        poll();
+      });
+    }
+    busy = true; lastTry = Date.now(); takeLock();
     return new Promise(function (res) {
       var settled = false;
       var done = function (v) {
-        if (settled) return; settled = true; busy = false;
+        if (settled) return; settled = true; busy = false; dropLock();
         res(v); waiters.splice(0).forEach(function (f) { f(v); });
       };
       var prevCb = client.callback, prevErr = client.error_callback;
       client.callback = function (r) {
         client.callback = prevCb; client.error_callback = prevErr;
-        if (r && r.access_token) { store(r); done(true); } else done(false);
+        if (r && r.access_token) { store(r); learnHint(); done(true); } else done(false);
       };
       client.error_callback = function () {
         client.callback = prevCb; client.error_callback = prevErr; done(false);
       };
-      try { client.requestAccessToken({ prompt: '' }); } catch (e) { done(false); }
+      var h = hint(), opts = { prompt: '' }; if (h) opts.hint = h;
+      try { client.requestAccessToken(opts); } catch (e) { done(false); }
       setTimeout(function () { done(false); }, 8000);
     });
   }

@@ -278,20 +278,29 @@ function gisReady(){ return !!(window.google&&google.accounts&&google.accounts.o
    updates don't ask you to reconnect. Before it expires, and whenever it's missing, a silent refresh
    is attempted — first on load, then again on your first click/keypress (browsers only let the
    auto-closing Google popup open from a user gesture). The big "Connect" screen is a last resort. */
-const TOK_KEY='apexGTok';
+const TOK_KEY='apexGTok', HINT_KEY='apexGHint', LOCK_KEY='apexGTokLock';
+/* hint = the signed-in account's email, so a renewal never shows Google's "Choose an account";
+   lock = only one Apex window renews at a time, the others pick the new token up from storage */
+function gHint(){ try{ return localStorage.getItem(HINT_KEY)||''; }catch(e){ return ''; } }
+function otherRenewing(){ try{ return Date.now()-(+localStorage.getItem(LOCK_KEY)||0)<12000; }catch(e){ return false; } }
+function setLock(on){ try{ on? localStorage.setItem(LOCK_KEY,String(Date.now())) : localStorage.removeItem(LOCK_KEY); }catch(e){} }
 function saveTok(){ try{ localStorage.setItem(TOK_KEY,JSON.stringify({t:token,e:tokenExp})); }catch(e){} }
 function loadTok(){ try{ const s=JSON.parse(localStorage.getItem(TOK_KEY)||localStorage.getItem('apexGTok')||'null'); if(s&&s.e>Date.now()+30000){ token=s.t; tokenExp=s.e; return true; } }catch(e){} return false; }
 let authBusy=false, lastSilent=0, silentWaiters=[];
 function gotToken(r){ token=r.access_token; tokenExp=Date.now()+(r.expires_in||3600)*1000-60000; connected=true; saveTok(); setStatus('ok','Connected'); }
 function silentRefresh(){                       // resolves true/false, never throws, never prompts
   if(!tokenClient||authBusy) return Promise.resolve(false);
-  authBusy=true; lastSilent=Date.now();
+  if(otherRenewing()){ authBusy=true; lastSilent=Date.now();
+    return new Promise(res=>{ let w=0; const poll=()=>{ if(loadTok()){ connected=true; setStatus('ok','Connected'); authBusy=false; res(true); silentWaiters.splice(0).forEach(f=>f(true)); return; }
+      w+=500; if(w>=12000){ authBusy=false; res(false); silentWaiters.splice(0).forEach(f=>f(false)); return; } setTimeout(poll,500); }; poll(); }); }
+  authBusy=true; lastSilent=Date.now(); setLock(true);
   return new Promise(res=>{
-    const done=v=>{ authBusy=false; res(v); silentWaiters.splice(0).forEach(f=>f(v)); };
+    const done=v=>{ if(!authBusy) return; authBusy=false; setLock(false); res(v); silentWaiters.splice(0).forEach(f=>f(v)); };
     const prevCb=tokenClient.callback, prevErr=tokenClient.error_callback;
     tokenClient.callback=r=>{ tokenClient.callback=prevCb; tokenClient.error_callback=prevErr; if(r&&r.access_token){ gotToken(r); done(true); } else done(false); };
     tokenClient.error_callback=()=>{ tokenClient.callback=prevCb; tokenClient.error_callback=prevErr; done(false); };
-    try{ tokenClient.requestAccessToken({prompt:''}); }catch(e){ done(false); }
+    const h=gHint(), o={prompt:''}; if(h) o.hint=h;
+    try{ tokenClient.requestAccessToken(o); }catch(e){ done(false); }
     setTimeout(()=>{ if(authBusy) done(false); }, 8000);
   });
 }
@@ -315,7 +324,7 @@ function initAuth(){
 },true));
 // Proactive renewal a few minutes before expiry (works without a gesture when the popup is allowed).
 setInterval(()=>{ if(!MOCK&&tokenClient&&connected&&token&&tokenExp-Date.now()<5*60000&&!authBusy&&Date.now()-lastSilent>60000) silentRefresh(); }, 60000);
-function connect(){ if(!tokenClient){ toast('Google sign-in is still loading — try again in a second'); return; } tokenClient.requestAccessToken({prompt: connected?'':'consent'}); }
+function connect(){ if(!tokenClient){ toast('Google sign-in is still loading — try again in a second'); return; } const o={prompt: connected?'':'consent'}; const h=gHint(); if(h&&connected) o.hint=h; tokenClient.requestAccessToken(o); }
 async function ensureToken(){ if(MOCK) return true; if(token&&tokenExp>Date.now()) return true; if(!tokenClient) return false;
   if(loadTok()) return true;
   if(authBusy) return new Promise(res=>silentWaiters.push(res));
@@ -342,6 +351,7 @@ async function loadCalendars(){
   const j=await api('/users/me/calendarList?minAccessRole=reader');
   calendars=(j.items||[]).filter(c=>!c.deleted).map(c=>({id:c.id,summary:c.summaryOverride||c.summary,color:c.backgroundColor||'#a9741f',primary:!!c.primary,writable:/owner|writer/.test(c.accessRole)}));
   calendars.sort((a,b)=>(b.primary-a.primary)||a.summary.localeCompare(b.summary));
+  { const pc=calendars.find(c=>c.primary); if(pc&&/@/.test(pc.id)) try{ localStorage.setItem(HINT_KEY,pc.id); }catch(e){} }
   // other people's accounts start hidden (you can switch any of them on in the list); done once per calendar
   prefs.seen=prefs.seen||{};
   calendars.forEach(cal=>{ if(prefs.seen[cal.id]) return; prefs.seen[cal.id]=1; const other=/@/.test(cal.id)&&!cal.primary&&!/group\.calendar\.google\.com$|holiday|import\.calendar/.test(cal.id); if(other) prefs.hidden[cal.id]=1; });
